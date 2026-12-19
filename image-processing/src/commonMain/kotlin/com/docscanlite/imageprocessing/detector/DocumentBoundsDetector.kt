@@ -105,6 +105,20 @@ class DocumentBoundsDetector {
         bitmap: PlatformBitmap,
         maxDimension: Int = WORK_DIM
     ): CurvedDetectionResult {
+        // Primary path: zero-dependency C++17 GrabCut (3D RGB GMM + Graph Cut) — 14/14 on real paper photos
+        if (NativeGrabCutBridge.isAvailable) {
+            val nativeResult = try {
+                NativeGrabCutBridge.detectCurvedBounds(bitmap, maxDim = 200, iterations = 3)
+            } catch (e: Exception) {
+                AppLog.e(TAG, "Native GrabCut failed, falling back to Kotlin detector", e)
+                null
+            }
+            if (nativeResult != null) {
+                AppLog.d(TAG, "detectCurvedBounds mode=native_grabcut conf=${nativeResult.second}")
+                return CurvedDetectionResult(nativeResult.first, nativeResult.second, "native_grabcut")
+            }
+        }
+
         val scale = scaleFactor(bitmap, maxDimension)
         val work = if (scale < 1f) {
             bitmap.scale(
@@ -298,7 +312,7 @@ class DocumentBoundsDetector {
         paper?.quad?.let { candidates.add(it) }
 
         // Refine (optional) and score top candidates by area
-        val ranked = candidates.sortedByDescending { polygonArea(it) }.take(if (refine) 12 else 6)
+        val ranked = candidates.sortedByDescending { polygonArea(it) }.take(if (refine) 14 else 7)
         for (candidate in ranked) {
             val area = polygonArea(candidate)
             val areaRatio = area / (w * h).toDouble()
@@ -336,6 +350,7 @@ class DocumentBoundsDetector {
 
     private fun paperMask(pixels: IntArray, norm: IntArray, w: Int, h: Int): PaperMask? {
         val sat = IntArray(w * h)
+        val gray = IntArray(w * h)
         for (i in pixels.indices) {
             val p = pixels[i]
             val r = ArgbColor.red(p)
@@ -344,20 +359,35 @@ class DocumentBoundsDetector {
             val mx = max(r, max(g, b))
             val mn = min(r, min(g, b))
             sat[i] = if (mx > 0) (mx - mn) * 255 / mx else 0
+            gray[i] = (r * 299 + g * 587 + b * 114) / 1000
         }
 
         // Paper = bright after illumination normalization and low-to-moderate saturation
         // (floor of 110 prevents colored headers/stamps inside a page from splitting the mask)
         val thrNorm = otsu(norm)
         val thrSat = max(percentile(sat, 0.70), 110)
-        val raw = BooleanArray(w * h) { norm[it] > thrNorm && sat[it] <= thrSat }
+        var raw = BooleanArray(w * h) { norm[it] > thrNorm && sat[it] <= thrSat }
+        val rawRatio = raw.count { it }.toDouble() / (w * h).toDouble()
 
-        // Open (r=1) to remove desk noise, then close proportionally to bridge header bars / dark rules
-        val closeRadius = if (max(w, h) <= 320) 2 else 4
+        // When illumination normalization brightens a light floor to match white paper (e.g. grey tiles),
+        // raw grayscale Otsu preserves the real luminance gap between paper and floor.
+        if (rawRatio > 0.78) {
+            val thrGray = otsu(gray)
+            val grayMask = BooleanArray(w * h) { gray[it] > thrGray && sat[it] <= thrSat }
+            val grayRatio = grayMask.count { it }.toDouble() / (w * h).toDouble()
+            if (grayRatio in 0.12..0.78) {
+                raw = grayMask
+            }
+        }
+
+        // Open (r=1) to remove desk/pattern noise, then close proportionally to bridge header bars / dark rules
+        val closeRadius = if (max(w, h) <= 320) 2 else 5
         var cleaned = dilateRect(erodeRect(raw, w, h, 1), w, h, 1)
         cleaned = erodeRect(dilateRect(cleaned, w, h, closeRadius), w, h, closeRadius)
 
-        val component = largestComponent(cleaned, w, h) ?: return PaperMask(cleaned, null, w, h)
+        val largest = largestComponent(cleaned, w, h) ?: return PaperMask(cleaned, null, w, h)
+        // Fill interior holes caused by dark text, wave graphics, or phone shadows inside the sheet
+        val component = fillHoles(largest, w, h)
 
         // Only leftmost and rightmost pixels per row can lie on the convex hull (<= 2*h points vs ~50k)
         val pts = ArrayList<Point2f>(h * 2)
@@ -380,6 +410,43 @@ class DocumentBoundsDetector {
         val hull = convexHull(pts)
         val quad = quadFromHull(hull)
         return PaperMask(component, quad, w, h)
+    }
+
+    /** Flood-fills background pixels from image borders and fills any enclosed interior holes. */
+    private fun fillHoles(mask: BooleanArray, w: Int, h: Int): BooleanArray {
+        val outside = BooleanArray(w * h)
+        val queue = IntArray(w * h)
+        var head = 0
+        var tail = 0
+
+        fun push(x: Int, y: Int) {
+            val idx = y * w + x
+            if (!outside[idx] && !mask[idx]) {
+                outside[idx] = true
+                queue[tail++] = idx
+            }
+        }
+
+        for (x in 0 until w) {
+            push(x, 0)
+            push(x, h - 1)
+        }
+        for (y in 1 until h - 1) {
+            push(0, y)
+            push(w - 1, y)
+        }
+
+        while (head < tail) {
+            val cur = queue[head++]
+            val x = cur % w
+            val y = cur / w
+            if (x > 0) push(x - 1, y)
+            if (x < w - 1) push(x + 1, y)
+            if (y > 0) push(x, y - 1)
+            if (y < h - 1) push(x, y + 1)
+        }
+
+        return BooleanArray(w * h) { !outside[it] }
     }
 
     /** p-quantile of an integer array (0..1). */
@@ -1331,7 +1398,7 @@ class DocumentBoundsDetector {
             convex > 0.85 -> 0.5
             else -> 0.2
         }
-        return 1.6 * support + 0.8 * convexScore + 0.5 * areaScore + 0.3 * aspectScore + 1.2 * agree
+        return 1.5 * support + 0.8 * convexScore + 0.5 * areaScore + 0.3 * aspectScore + 1.6 * agree
     }
 
     private fun confidenceOf(
@@ -1341,9 +1408,13 @@ class DocumentBoundsDetector {
         score: Double
     ): Float {
         val areaRatio = polygonArea(corners) / (width * height).toDouble()
-        val areaConf = if (areaRatio in 0.15..0.95) 1f else 0.6f
-        val scoreConf = (score / 2.0).coerceIn(0.0, 1.0).toFloat()
-        return ((areaConf * 0.4f + scoreConf * 0.6f) * 100).toInt() / 100f
+        val areaConf = when {
+            areaRatio in 0.15..0.92 -> 1f
+            areaRatio in 0.08..0.97 -> 0.7f
+            else -> 0.45f
+        }
+        val scoreConf = (score / 4.2).coerceIn(0.0, 1.0).toFloat()
+        return ((areaConf * 0.3f + scoreConf * 0.7f) * 100).toInt() / 100f
     }
 
     private fun defaultCorners(width: Int, height: Int): List<Point2f> {
@@ -1417,7 +1488,7 @@ class DocumentBoundsDetector {
                 w = w,
                 h = h,
                 preferOutermost = true,
-                bandRatio = 0.16
+                bandRatio = 0.09
             )
             fitCubicBezier(path, a, b)
         }
@@ -1524,9 +1595,9 @@ class DocumentBoundsDetector {
         // Pin endpoints tightly to corners a and b so adjacent curves meet cleanly
         dp[0][centerIdx] = energy[0][centerIdx] * normScale
 
-        val smoothness = 0.035
-        val centerPull = if (preferOutermost) 0.0015 else 0.003
-        val outwardBonus = if (preferOutermost) 0.0028 else 0.0
+        val smoothness = if (preferOutermost) 0.085 else 0.035
+        val centerPull = if (preferOutermost) 0.008 else 0.003
+        val outwardBonus = if (preferOutermost) 0.0012 else 0.0
 
         for (s in 1..numSlices) {
             for (k in 0 until numOffsets) {

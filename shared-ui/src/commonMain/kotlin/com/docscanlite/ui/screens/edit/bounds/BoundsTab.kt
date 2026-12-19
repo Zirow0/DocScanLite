@@ -161,6 +161,7 @@ private fun BoundsEditor(
                 }
                 if (detectionMode != null && isCurvedMode) {
                     val badge = when (detectionMode) {
+                        "native_grabcut" -> "GrabCut"
                         "mask_dp" -> "Авто"
                         "outermost_dp" -> "Тінь"
                         else -> null

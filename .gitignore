@@ -100,3 +100,4 @@ Thumbs.db
 # DocScan Lite specific
 app/release/
 app/debug/
+native/build/
