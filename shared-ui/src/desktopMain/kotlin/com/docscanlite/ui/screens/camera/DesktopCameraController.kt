@@ -8,50 +8,46 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.docscanlite.core.graphics.PlatformBitmap
 import com.docscanlite.core.utils.AppLog
 import com.docscanlite.core.utils.AppStorage
 import com.docscanlite.core.utils.ImageUtils
+import com.docscanlite.imageprocessing.detector.DocumentBoundsDetector
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import java.awt.BasicStroke
 import java.awt.Color as AwtColor
 import java.awt.Font
 import java.awt.GradientPaint
 import java.awt.RenderingHints
+import java.awt.geom.AffineTransform
 import java.awt.geom.Path2D
 import java.awt.image.BufferedImage
 import java.io.File
 import javax.imageio.ImageIO
+import kotlin.math.roundToInt
 
 enum class SyntheticDocumentPreset(val title: String) {
     PERSPECTIVE_INVOICE("Рахунок (кут)"),
@@ -66,10 +62,11 @@ sealed class DesktopCameraSource {
 
 /**
  * Linux Desktop camera controller providing realistic document scenes & custom file loading
- * for manual DevBench testing and LLM Agent automated journeys.
+ * with live bounds detection, simulated zoom, manual tap-to-focus logging, and flash/torch illumination preview.
  */
 class DesktopCameraController(
-    private val storage: AppStorage
+    private val storage: AppStorage,
+    private val boundsDetector: DocumentBoundsDetector
 ) : CameraCaptureController {
 
     private val _source = MutableStateFlow<DesktopCameraSource>(
@@ -90,8 +87,11 @@ class DesktopCameraController(
         return true
     }
 
-    fun renderCurrentFrame(): BufferedImage {
-        return when (val current = _source.value) {
+    fun renderCurrentFrame(
+        zoomRatio: Float = 1.0f,
+        applyFlashBoost: Boolean = false
+    ): BufferedImage {
+        val base = when (val current = _source.value) {
             is DesktopCameraSource.Preset -> generateSyntheticDocument(current.preset)
             is DesktopCameraSource.CustomFile -> {
                 try {
@@ -102,26 +102,96 @@ class DesktopCameraController(
                 }
             }
         }
+        return applySimulatedOptics(base, zoomRatio, applyFlashBoost)
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    override fun CameraViewport(
-        isCapturing: Boolean,
+    override fun CameraPreviewSurface(
+        flashMode: CameraFlashMode,
+        zoomRatio: Float,
+        focusRequest: CameraFocusRequest?,
+        captureTrigger: Int,
+        onCapabilitiesChanged: (CameraCapabilities) -> Unit,
+        onPermissionStateChanged: (Boolean) -> Unit,
+        onLiveBoundsDetected: (LiveDetectedBounds?) -> Unit,
         onNavigateBack: () -> Unit,
-        onCaptureStarted: () -> Unit,
         onPhotoCaptured: (String) -> Unit,
         onCaptureError: (String) -> Unit
     ) {
         val currentSource by _source.collectAsState()
+
+        LaunchedEffect(Unit) {
+            onPermissionStateChanged(true)
+            onCapabilitiesChanged(
+                CameraCapabilities(
+                    minZoomRatio = 0.5f,
+                    maxZoomRatio = 4.0f,
+                    hasFlashUnit = true
+                )
+            )
+        }
+
+        // Run fast low-res preview DocumentBoundsDetector (256px, no sub-pixel refine) on live viewfinder
+        LaunchedEffect(currentSource) {
+            val detected = withContext(Dispatchers.Default) {
+                try {
+                    val frame = renderCurrentFrame(zoomRatio = 1.0f, applyFlashBoost = false)
+                    val res = boundsDetector.detectPreviewBounds(PlatformBitmap(frame))
+                    if (res.confidence >= 0.45f && res.corners.size == 4) {
+                        LiveDetectedBounds(
+                            corners = res.corners,
+                            frameWidth = frame.width,
+                            frameHeight = frame.height,
+                            confidence = res.confidence,
+                            isAlreadyZoomed = false
+                        )
+                    } else {
+                        null
+                    }
+                } catch (e: Exception) {
+                    AppLog.e("DesktopCamera", "Live bounds detection failed", e)
+                    null
+                }
+            }
+            onLiveBoundsDetected(detected)
+        }
+
+        LaunchedEffect(focusRequest?.timestampMs) {
+            focusRequest?.let {
+                AppLog.d(
+                    "DesktopCamera",
+                    "Simulated manual focus locked at (${(it.normalizedX * 100).roundToInt()}%, ${(it.normalizedY * 100).roundToInt()}%)"
+                )
+            }
+        }
+
+        LaunchedEffect(captureTrigger) {
+            if (captureTrigger > 0) {
+                try {
+                    val flashBoost = flashMode == CameraFlashMode.ON || flashMode == CameraFlashMode.TORCH
+                    val buffered = renderCurrentFrame(zoomRatio = zoomRatio, applyFlashBoost = flashBoost)
+                    val tempPath = storage.createTempImagePath()
+                    val saved = ImageUtils.saveBitmap(PlatformBitmap(buffered), tempPath, quality = 95)
+                    if (saved) {
+                        onPhotoCaptured(tempPath)
+                    } else {
+                        onCaptureError("Не вдалося зберегти знімок на Linux")
+                    }
+                } catch (e: Exception) {
+                    onCaptureError(e.message ?: "Помилка генерації кадру")
+                }
+            }
+        }
+
         val frameBitmap = remember(currentSource) {
-            renderCurrentFrame().toComposeImageBitmap()
+            renderCurrentFrame(zoomRatio = 1.0f, applyFlashBoost = false).toComposeImageBitmap()
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF141619))
+                .background(Color(0xFF282019)),
+            contentAlignment = Alignment.Center
         ) {
             Image(
                 bitmap = frameBitmap,
@@ -129,90 +199,50 @@ class DesktopCameraController(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = zoomRatio,
+                        scaleY = zoomRatio
+                    )
                     .testTag("camera_viewfinder")
             )
 
-            TopAppBar(
-                title = { Text("Зробити фото") },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onNavigateBack,
-                        modifier = Modifier.testTag("btn_camera_back")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Назад",
-                            tint = Color.White
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Black.copy(alpha = 0.55f),
-                    titleContentColor = Color.White
-                ),
-                modifier = Modifier.align(Alignment.TopCenter)
-            )
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .padding(vertical = 16.dp, horizontal = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SyntheticDocumentPreset.entries.forEach { preset ->
-                        val selected = (currentSource as? DesktopCameraSource.Preset)?.preset == preset
-                        FilterChip(
-                            selected = selected,
-                            onClick = { selectPreset(preset) },
-                            label = { Text(preset.title) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                labelColor = Color.White,
-                                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier.testTag("camera_preset_${preset.name}")
-                        )
-                    }
-                }
-
-                Button(
-                    onClick = {
-                        onCaptureStarted()
-                        try {
-                            val buffered = renderCurrentFrame()
-                            val tempPath = storage.createTempImagePath()
-                            val saved = ImageUtils.saveBitmap(PlatformBitmap(buffered), tempPath, quality = 95)
-                            if (saved) {
-                                onPhotoCaptured(tempPath)
-                            } else {
-                                onCaptureError("Не вдалося зберегти знімок на Linux")
-                            }
-                        } catch (e: Exception) {
-                            onCaptureError(e.message ?: "Помилка генерації кадру")
-                        }
-                    },
-                    enabled = !isCapturing,
+            // Subtle torch illumination simulation when TORCH mode is active
+            if (flashMode == CameraFlashMode.TORCH) {
+                Box(
                     modifier = Modifier
-                        .size(72.dp)
-                        .testTag("btn_capture_photo"),
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        disabledContainerColor = Color.Gray
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Зробити фото",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(32.dp)
+                        .fillMaxSize()
+                        .background(Color(0xFFFFF8E1).copy(alpha = 0.14f))
+                )
+            }
+        }
+    }
+
+    @Composable
+    override fun PlatformControlsContent() {
+        val currentSource by _source.collectAsState()
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Сцена Linux-камери",
+                color = Color(0xFF9CA3AF),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SyntheticDocumentPreset.entries.forEach { preset ->
+                    val selected = (currentSource as? DesktopCameraSource.Preset)?.preset == preset
+                    FilterChip(
+                        selected = selected,
+                        onClick = { selectPreset(preset) },
+                        label = { Text(preset.title, fontSize = 11.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            labelColor = Color.White,
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("camera_preset_${preset.name}")
                     )
                 }
             }
@@ -220,6 +250,37 @@ class DesktopCameraController(
     }
 
     companion object {
+        private fun applySimulatedOptics(
+            src: BufferedImage,
+            zoomRatio: Float,
+            flashBoost: Boolean
+        ): BufferedImage {
+            if (kotlin.math.abs(zoomRatio - 1.0f) < 0.02f && !flashBoost) return src
+            val w = src.width
+            val h = src.height
+            val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            val g = out.createGraphics()
+            try {
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+                g.color = AwtColor(32, 36, 42)
+                g.fillRect(0, 0, w, h)
+
+                val scaledW = (w * zoomRatio).roundToInt()
+                val scaledH = (h * zoomRatio).roundToInt()
+                val dx = (w - scaledW) / 2
+                val dy = (h - scaledH) / 2
+                g.drawImage(src, dx, dy, scaledW, scaledH, null)
+
+                if (flashBoost) {
+                    g.color = AwtColor(255, 252, 235, 28)
+                    g.fillRect(0, 0, w, h)
+                }
+            } finally {
+                g.dispose()
+            }
+            return out
+        }
+
         /**
          * Generates a crisp 900x1200 synthetic document photo with realistic contrast borders
          * so DocumentBoundsDetector, PerspectiveTransform, ImageFilter, and Tesseract OCR can all be tested.
@@ -269,7 +330,7 @@ class DesktopCameraController(
 
                 // Subtle drop shadow
                 g.color = AwtColor(0, 0, 0, 90)
-                val shadowTx = java.awt.geom.AffineTransform.getTranslateInstance(10.0, 14.0)
+                val shadowTx = AffineTransform.getTranslateInstance(10.0, 14.0)
                 g.fill(paperPath.createTransformedShape(shadowTx))
 
                 // Paper sheet fill
@@ -325,6 +386,7 @@ class DesktopCameraController(
                 g.drawString("ПЕРЕВІРЕНО", 525, 905)
                 g.font = Font(Font.SANS_SERIF, Font.PLAIN, 16)
                 g.drawString("DocScan Lite QA", 530, 935)
+                g.clip = oldClip
             } finally {
                 g.dispose()
             }

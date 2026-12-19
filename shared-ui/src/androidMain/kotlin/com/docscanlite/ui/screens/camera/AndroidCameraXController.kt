@@ -2,9 +2,16 @@ package com.docscanlite.ui.screens.camera
 
 import android.Manifest
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -17,53 +24,57 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.docscanlite.core.graphics.PlatformBitmap
+import com.docscanlite.core.utils.AppLog
 import com.docscanlite.core.utils.AppStorage
+import com.docscanlite.imageprocessing.detector.DocumentBoundsDetector
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
 import com.google.accompanist.permissions.shouldShowRationale
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class AndroidCameraXController(
-    private val storage: AppStorage
+    private val storage: AppStorage,
+    private val boundsDetector: DocumentBoundsDetector
 ) : CameraCaptureController {
 
-    @OptIn(ExperimentalPermissionsApi::class, ExperimentalMaterial3Api::class)
+    @OptIn(ExperimentalPermissionsApi::class)
     @Composable
-    override fun CameraViewport(
-        isCapturing: Boolean,
+    override fun CameraPreviewSurface(
+        flashMode: CameraFlashMode,
+        zoomRatio: Float,
+        focusRequest: CameraFocusRequest?,
+        captureTrigger: Int,
+        onCapabilitiesChanged: (CameraCapabilities) -> Unit,
+        onPermissionStateChanged: (Boolean) -> Unit,
+        onLiveBoundsDetected: (LiveDetectedBounds?) -> Unit,
         onNavigateBack: () -> Unit,
-        onCaptureStarted: () -> Unit,
         onPhotoCaptured: (String) -> Unit,
         onCaptureError: (String) -> Unit
     ) {
@@ -71,108 +82,192 @@ class AndroidCameraXController(
         val lifecycleOwner = LocalLifecycleOwner.current
         val cameraPermission = rememberPermissionState(Manifest.permission.CAMERA)
         var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+        var camera by remember { mutableStateOf<Camera?>(null) }
         var previewView by remember { mutableStateOf<PreviewView?>(null) }
+        val latestBoundsCallback by rememberUpdatedState(onLiveBoundsDetected)
+        val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+        val mainHandler = remember { Handler(Looper.getMainLooper()) }
+        val lastAnalysisMs = remember { AtomicLong(0L) }
 
-        LaunchedEffect(Unit) {
-            if (!cameraPermission.status.isGranted) {
+        val isGranted = cameraPermission.status.isGranted
+
+        LaunchedEffect(isGranted) {
+            onPermissionStateChanged(isGranted)
+            if (!isGranted) {
                 cameraPermission.launchPermissionRequest()
             }
         }
 
+        // Turn off torch and shut down analyzer executor cleanly when leaving the camera screen
+        DisposableEffect(camera) {
+            onDispose {
+                camera?.cameraControl?.enableTorch(false)
+            }
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                analysisExecutor.shutdown()
+            }
+        }
+
+        // Apply flash mode & torch to CameraX
+        LaunchedEffect(flashMode, camera, imageCapture) {
+            val cam = camera ?: return@LaunchedEffect
+            val capture = imageCapture ?: return@LaunchedEffect
+            if (!cam.cameraInfo.hasFlashUnit()) return@LaunchedEffect
+
+            cam.cameraControl.enableTorch(flashMode == CameraFlashMode.TORCH)
+            capture.flashMode = when (flashMode) {
+                CameraFlashMode.OFF, CameraFlashMode.TORCH -> ImageCapture.FLASH_MODE_OFF
+                CameraFlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                CameraFlashMode.ON -> ImageCapture.FLASH_MODE_ON
+            }
+        }
+
+        // Apply zoom ratio to CameraX
+        LaunchedEffect(zoomRatio, camera) {
+            val cam = camera ?: return@LaunchedEffect
+            val zoomState = cam.cameraInfo.zoomState.value
+            val minZ = zoomState?.minZoomRatio ?: 1.0f
+            val maxZ = zoomState?.maxZoomRatio ?: 4.0f
+            cam.cameraControl.setZoomRatio(zoomRatio.coerceIn(minZ, maxZ))
+        }
+
+        // Apply manual tap-to-focus via CameraX FocusMeteringAction
+        LaunchedEffect(focusRequest?.timestampMs, camera, previewView) {
+            val req = focusRequest ?: return@LaunchedEffect
+            val cam = camera ?: return@LaunchedEffect
+            val view = previewView ?: return@LaunchedEffect
+            if (view.width <= 0 || view.height <= 0) return@LaunchedEffect
+
+            val point = view.meteringPointFactory.createPoint(
+                req.normalizedX * view.width,
+                req.normalizedY * view.height
+            )
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            cam.cameraControl.startFocusAndMetering(action)
+            AppLog.d("AndroidCameraX", "FocusMetering triggered at (${req.normalizedX}, ${req.normalizedY})")
+        }
+
+        // Trigger capture when shutter/confirm is pressed
+        LaunchedEffect(captureTrigger) {
+            if (captureTrigger > 0) {
+                takePhoto(context, imageCapture, onPhotoCaptured, onCaptureError)
+            }
+        }
+
         when {
-            cameraPermission.status.isGranted -> {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            PreviewView(ctx).apply {
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                scaleType = PreviewView.ScaleType.FIT_CENTER
-                                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                previewView = this
-                            }
-                        }
-                    )
-
-                    LaunchedEffect(previewView) {
-                        val view = previewView ?: return@LaunchedEffect
-                        val cameraProvider = ProcessCameraProvider.getInstance(context).get()
-                        val preview = Preview.Builder()
-                            .setTargetAspectRatio(AspectRatio.RATIO_16_9)
-                            .build()
-                            .also { it.setSurfaceProvider(view.surfaceProvider) }
-
-                        val capture = ImageCapture.Builder()
-                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                            .setTargetAspectRatio(AspectRatio.RATIO_16_9)
-                            .build()
-
-                        try {
-                            cameraProvider.unbindAll()
-                            cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                CameraSelector.DEFAULT_BACK_CAMERA,
-                                preview,
-                                capture
+            isGranted -> {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        PreviewView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            imageCapture = capture
+                            scaleType = PreviewView.ScaleType.FIT_CENTER
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            previewView = this
+                        }
+                    }
+                )
+
+                LaunchedEffect(previewView) {
+                    val view = previewView ?: return@LaunchedEffect
+                    val cameraProvider = ProcessCameraProvider.getInstance(context).get()
+                    val preview = Preview.Builder()
+                        .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                        .build()
+                        .also { it.setSurfaceProvider(view.surfaceProvider) }
+
+                    val capture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                        .build()
+
+                    val analysisResolution = androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            androidx.camera.core.resolutionselector.ResolutionStrategy(
+                                android.util.Size(360, 480),
+                                androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            )
+                        )
+                        .build()
+
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .setResolutionSelector(analysisResolution)
+                        .build()
+
+                    analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        try {
+                            val now = System.currentTimeMillis()
+                            if (now - lastAnalysisMs.get() < 250L) return@setAnalyzer
+                            lastAnalysisMs.set(now)
+
+                            val rawBitmap = imageProxy.toBitmap()
+                            val rotation = imageProxy.imageInfo.rotationDegrees
+                            val upright = if (rotation != 0) {
+                                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                                Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, m, false)
+                                    .also { rawBitmap.recycle() }
+                            } else {
+                                rawBitmap
+                            }
+
+                            try {
+                                val result = boundsDetector.detectPreviewBounds(PlatformBitmap(upright))
+                                val live = if (result.confidence >= 0.45f && result.corners.size == 4) {
+                                    LiveDetectedBounds(
+                                        corners = result.corners,
+                                        frameWidth = upright.width,
+                                        frameHeight = upright.height,
+                                        confidence = result.confidence,
+                                        isAlreadyZoomed = true
+                                    )
+                                } else {
+                                    null
+                                }
+                                mainHandler.post { latestBoundsCallback(live) }
+                            } finally {
+                                upright.recycle()
+                            }
                         } catch (e: Exception) {
-                            onCaptureError(e.message ?: "Camera bind error")
+                            AppLog.e("AndroidCameraX", "Live analysis error", e)
+                        } finally {
+                            imageProxy.close()
                         }
                     }
 
-                    TopAppBar(
-                        title = { Text("Зробити фото") },
-                        navigationIcon = {
-                            IconButton(
-                                onClick = onNavigateBack,
-                                modifier = Modifier.testTag("btn_camera_back")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Назад",
-                                    tint = Color.White
-                                )
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Black.copy(alpha = 0.5f),
-                            titleContentColor = Color.White
-                        ),
-                        modifier = Modifier.align(Alignment.TopCenter)
-                    )
+                    try {
+                        cameraProvider.unbindAll()
+                        val boundCamera = cameraProvider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            preview,
+                            capture,
+                            analysis
+                        )
+                        camera = boundCamera
+                        imageCapture = capture
 
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Button(
-                            onClick = {
-                                onCaptureStarted()
-                                takePhoto(context, imageCapture, onPhotoCaptured, onCaptureError)
-                            },
-                            enabled = !isCapturing,
-                            modifier = Modifier
-                                .size(72.dp)
-                                .testTag("btn_capture_photo"),
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                disabledContainerColor = Color.Gray
+                        val zoomState = boundCamera.cameraInfo.zoomState.value
+                        onCapabilitiesChanged(
+                            CameraCapabilities(
+                                minZoomRatio = zoomState?.minZoomRatio ?: 1.0f,
+                                maxZoomRatio = zoomState?.maxZoomRatio ?: 4.0f,
+                                hasFlashUnit = boundCamera.cameraInfo.hasFlashUnit()
                             )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = "Зробити фото",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(32.dp)
-                            )
-                        }
+                        )
+                    } catch (e: Exception) {
+                        onCaptureError(e.message ?: "Camera bind error")
                     }
                 }
             }

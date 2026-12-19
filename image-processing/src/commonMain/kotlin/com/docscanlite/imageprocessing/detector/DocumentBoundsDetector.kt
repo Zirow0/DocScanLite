@@ -37,8 +37,11 @@ class DocumentBoundsDetector {
     companion object {
         private const val TAG = "DocumentBoundsDetector"
 
-        /** Longest side of the working image (balanced for speed & sub-pixel accuracy). */
+        /** Longest side of the working image for final photo capture (balanced for speed & accuracy). */
         private const val WORK_DIM = 512
+
+        /** Longest side for fast live camera preview detection (~4x fewer pixels). */
+        const val PREVIEW_WORK_DIM = 256
 
         /** Minimal number of contour points to consider a contour. */
         private const val MIN_CONTOUR_POINTS = 24
@@ -72,6 +75,13 @@ class DocumentBoundsDetector {
         detectBoundsWithConfidence(bitmap).corners
 
     /**
+     * Fast, low-load bounds detection tailored for live camera viewfinder preview.
+     * Downscales to [PREVIEW_WORK_DIM] (256px) and skips sub-pixel line refinement (~4x less CPU).
+     */
+    fun detectPreviewBounds(bitmap: PlatformBitmap): DetectionResult =
+        detectBoundsWithConfidence(bitmap, maxDimension = PREVIEW_WORK_DIM, refine = false)
+
+    /**
      * Create debug visualization bitmap with detected edges/contours overlaid.
      */
     fun createDebugVisualization(bitmap: PlatformBitmap): PlatformBitmap {
@@ -89,9 +99,16 @@ class DocumentBoundsDetector {
 
     /**
      * Detect document bounds with confidence score (0.0 = fallback, 1.0 = high confidence).
+     *
+     * @param maxDimension Longest side of working buffer (defaults to [WORK_DIM] = 512; use [PREVIEW_WORK_DIM] = 256 for live camera).
+     * @param refine Whether to run sub-pixel TLS line refinement on candidate sides (disable for fast live preview).
      */
-    fun detectBoundsWithConfidence(bitmap: PlatformBitmap): DetectionResult {
-        val scale = scaleFactor(bitmap)
+    fun detectBoundsWithConfidence(
+        bitmap: PlatformBitmap,
+        maxDimension: Int = WORK_DIM,
+        refine: Boolean = true
+    ): DetectionResult {
+        val scale = scaleFactor(bitmap, maxDimension)
         val work = if (scale < 1f) {
             bitmap.scale(
                 (bitmap.width * scale).toInt().coerceAtLeast(1),
@@ -111,7 +128,8 @@ class DocumentBoundsDetector {
             val gray = toGray(pixels)
             val norm = normalizeIllumination(gray, w, h)
             val (edges, grads) = detectEdges(norm, w, h)
-            val contours = traceContours(edges, w, h)
+            val minContourPts = if (max(w, h) <= 320) 12 else MIN_CONTOUR_POINTS
+            val contours = traceContours(edges, w, h, minContourPts)
             val gradScale = gradientScale(grads)
 
             // Independent cue: sheet of paper segmented from background
@@ -128,7 +146,7 @@ class DocumentBoundsDetector {
             val rankedContours = contours
                 .filter { it.size >= 8 && perimeterOf(it) >= minPerimeter }
                 .sortedByDescending { perimeterOf(it) }
-                .take(30)
+                .take(if (refine) 30 else 15)
 
             for (contour in rankedContours) {
                 val perimeter = perimeterOf(contour)
@@ -148,8 +166,8 @@ class DocumentBoundsDetector {
             // 2) Quadrilateral of the paper mask
             paper?.quad?.let { candidates.add(it) }
 
-            // Refine and score top candidates by area
-            val ranked = candidates.sortedByDescending { polygonArea(it) }.take(12)
+            // Refine (optional) and score top candidates by area
+            val ranked = candidates.sortedByDescending { polygonArea(it) }.take(if (refine) 12 else 6)
             for (candidate in ranked) {
                 val area = polygonArea(candidate)
                 val areaRatio = area / (w * h).toDouble()
@@ -157,15 +175,15 @@ class DocumentBoundsDetector {
                 val aspectRaw = aspectRatio(candidate)
                 if (aspectRaw < 0.25 || aspectRaw > 3.6) continue
 
-                val refined = refineCorners(candidate, grads, w, h)
-                val support = edgeSupport(refined, grads, gradScale, w, h)
-                val convex = convexity(refined)
-                val aspect = aspectRatio(refined)
-                val agree = paper?.let { agreement(refined, it, w, h) } ?: 0.0
+                val evaluated = if (refine) refineCorners(candidate, grads, w, h) else orderCorners(candidate)
+                val support = edgeSupport(evaluated, grads, gradScale, w, h)
+                val convex = convexity(evaluated)
+                val aspect = aspectRatio(evaluated)
+                val agree = paper?.let { agreement(evaluated, it, w, h) } ?: 0.0
                 val score = score(areaRatio, aspect, convex, support, agree)
                 if (score > bestScore) {
                     bestScore = score
-                    best = refined
+                    best = evaluated
                     bestInfo = "area=${formatTwoDecimals(areaRatio.toFloat())} aspect=${formatTwoDecimals(aspect.toFloat())} " +
                         "convex=${formatTwoDecimals(convex.toFloat())} support=${formatTwoDecimals(support.toFloat())} " +
                         "agree=${formatTwoDecimals(agree.toFloat())}"
@@ -222,9 +240,10 @@ class DocumentBoundsDetector {
         val thrSat = max(percentile(sat, 0.70), 110)
         val raw = BooleanArray(w * h) { norm[it] > thrNorm && sat[it] <= thrSat }
 
-        // Open (r=1) to remove desk noise, then close (r=4) to bridge header bars / dark rules
+        // Open (r=1) to remove desk noise, then close proportionally to bridge header bars / dark rules
+        val closeRadius = if (max(w, h) <= 320) 2 else 4
         var cleaned = dilateRect(erodeRect(raw, w, h, 1), w, h, 1)
-        cleaned = erodeRect(dilateRect(cleaned, w, h, 4), w, h, 4)
+        cleaned = erodeRect(dilateRect(cleaned, w, h, closeRadius), w, h, closeRadius)
 
         val component = largestComponent(cleaned, w, h) ?: return PaperMask(cleaned, null, w, h)
 
@@ -574,9 +593,9 @@ class DocumentBoundsDetector {
 
     // ------------------------------------------------------------------ pipeline
 
-    private fun scaleFactor(bitmap: PlatformBitmap): Float {
+    private fun scaleFactor(bitmap: PlatformBitmap, maxDimension: Int): Float {
         val largest = max(bitmap.width, bitmap.height)
-        return if (largest > WORK_DIM) WORK_DIM.toFloat() / largest else 1f
+        return if (largest > maxDimension) maxDimension.toFloat() / largest else 1f
     }
 
     private fun toGray(pixels: IntArray): IntArray {
@@ -837,7 +856,12 @@ class DocumentBoundsDetector {
     // ------------------------------------------------------------------ contours
 
     /** Moore-neighbour tracing of the edge map returning ordered contours. */
-    private fun traceContours(edges: BooleanArray, w: Int, h: Int): List<List<Point2f>> {
+    private fun traceContours(
+        edges: BooleanArray,
+        w: Int,
+        h: Int,
+        minContourPoints: Int = MIN_CONTOUR_POINTS
+    ): List<List<Point2f>> {
         val visited = BooleanArray(w * h)
         val contours = mutableListOf<List<Point2f>>()
 
@@ -875,7 +899,7 @@ class DocumentBoundsDetector {
                     if (contour.size > MAX_CONTOUR_POINTS) break
                 } while (!(x == startX && y == startY) && guard < maxSteps)
 
-                if (contour.size in MIN_CONTOUR_POINTS..MAX_CONTOUR_POINTS) {
+                if (contour.size in minContourPoints..MAX_CONTOUR_POINTS) {
                     contours.add(contour)
                 }
             }

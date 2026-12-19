@@ -19,5 +19,5 @@ fun androidPlatformModule(appContext: Context) = module {
     single { createAndroidPreferencesManager(appContext) }
     single<PlatformOcrService> { AndroidOcrService(appContext) }
     single<DocumentExporter> { AndroidDocumentExporter(appContext) }
-    single<CameraCaptureController> { AndroidCameraXController(get()) }
+    single<CameraCaptureController> { AndroidCameraXController(get(), get()) }
 }

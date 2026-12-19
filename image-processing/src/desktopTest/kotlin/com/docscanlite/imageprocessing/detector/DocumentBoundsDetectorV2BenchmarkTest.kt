@@ -127,6 +127,55 @@ class DocumentBoundsDetectorV2BenchmarkTest {
         File(outDir, "benchmark_report.txt").writeText(report)
     }
 
+    @Test
+    fun benchmarkFastPreviewModeLatencyAndIoU() {
+        val outDir = File("build/outputs/bounds-v2-benchmark").apply { mkdirs() }
+        val detector = DocumentBoundsDetector()
+        val scenes = listOf(
+            scenePerspectiveInvoice(),
+            sceneLowLightContract(),
+            sceneCleanNoteRect(),
+            sceneStrongShadowGradient(),
+            sceneRotated22DegTexturedDesk(),
+            sceneSpecularGlare(),
+            sceneLowContrastLightDesk()
+        )
+        // Warm up JIT
+        detector.detectPreviewBounds(PlatformBitmap(scenes.first().image))
+
+        var errSum = 0.0
+        var iouSum = 0.0
+        var msSum = 0L
+        val sb = StringBuilder()
+        sb.appendLine("=== FAST PREVIEW MODE (256px, refine=false) ===")
+        for (scene in scenes) {
+            val bmp = PlatformBitmap(scene.image)
+            val t0 = System.nanoTime()
+            val res = detector.detectPreviewBounds(bmp)
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            val m = evaluate(res.corners, res.confidence, ms, scene.groundTruth, scene.image.width, scene.image.height)
+            errSum += m.meanCornerErrPx
+            iouSum += m.iou
+            msSum += m.elapsedMs
+            sb.appendLine(
+                String.format(
+                    "%-28s | err=%5.1fpx (max=%5.1fpx) IoU=%.3f %3dms (c=%.2f)",
+                    scene.id, m.meanCornerErrPx, m.maxCornerErrPx, m.iou, m.elapsedMs, m.confidence
+                )
+            )
+        }
+        val n = scenes.size
+        sb.appendLine(
+            String.format(
+                "PREVIEW AVERAGE (%d scenes)  | avgErr=%5.1fpx IoU=%.3f avg=%3dms",
+                n, errSum / n, iouSum / n, msSum / n
+            )
+        )
+        val report = sb.toString()
+        println(report)
+        File(outDir, "preview_benchmark.txt").writeText(report)
+    }
+
     // ------------------------------------------------------------------ evaluation
 
     private fun evaluate(

@@ -88,12 +88,45 @@ class PhotoProcessSaveJourneyTest {
         }
         saveScreenshot(onRoot().captureToImage(), "01_gallery_empty.png")
 
-        // Step 2: Tap FAB '+' to open CameraScreen
+        // Step 2: Tap FAB '+' to open CameraScreen & wait for live cyan bounds frame
         onNodeWithTag("fab_add_document").performClick()
         waitUntil(timeoutMillis = 10_000) {
-            onAllNodesWithTag("btn_capture_photo").fetchSemanticsNodes().isNotEmpty()
+            onAllNodesWithTag("btn_capture_photo").fetchSemanticsNodes().isNotEmpty() &&
+                onAllNodesWithTag("camera_live_bounds_overlay").fetchSemanticsNodes().isNotEmpty()
         }
+        waitForIdle()
         saveScreenshot(onRoot().captureToImage(), "02_camera_viewfinder.png")
+
+        // Step 2b: Verify Flash cycle, 3x3 Grid, Zoom 2x -> 1x, and Manual Tap-to-Focus reticle
+        onNodeWithTag("btn_camera_flash").performClick() // OFF -> AUTO
+        onNodeWithTag("btn_camera_flash").performClick() // AUTO -> ON
+        waitUntil(timeoutMillis = 5_000) {
+            onAllNodesWithTag("camera_flash_badge").fetchSemanticsNodes().isNotEmpty()
+        }
+        onNodeWithTag("btn_camera_grid").performClick()
+        waitUntil(timeoutMillis = 5_000) {
+            onAllNodesWithTag("camera_grid_overlay").fetchSemanticsNodes().isNotEmpty()
+        }
+        onNodeWithTag("btn_zoom_2.0").performClick()
+
+        // Pause auto-advance so the 1600ms focus auto-hide delay doesn't immediately clear the reticle
+        mainClock.autoAdvance = false
+        onNodeWithTag("camera_viewfinder_container").performClick() // triggers manual focus reticle
+        mainClock.advanceTimeBy(300L)
+        assertTrue(
+            onAllNodesWithTag("camera_focus_indicator").fetchSemanticsNodes().isNotEmpty(),
+            "Manual focus reticle should be visible right after tapping viewfinder"
+        )
+        saveScreenshot(onRoot().captureToImage(), "02b_camera_controls_focus_grid_flash_zoom.png")
+        mainClock.autoAdvance = true
+        waitForIdle()
+
+        // Reset zoom back to 1x and grid/flash off before full-document capture
+        onNodeWithTag("btn_zoom_1.0").performClick()
+        onNodeWithTag("btn_camera_grid").performClick()
+        onNodeWithTag("btn_camera_flash").performClick() // ON -> TORCH
+        onNodeWithTag("btn_camera_flash").performClick() // TORCH -> OFF
+        waitForIdle()
 
         // Step 3: Tap Capture button -> takes synthetic document photo & opens EditScreen (BOUNDS tab)
         onNodeWithTag("btn_capture_photo").performClick()

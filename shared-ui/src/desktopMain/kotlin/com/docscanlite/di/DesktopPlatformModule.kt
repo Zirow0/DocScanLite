@@ -23,5 +23,5 @@ fun desktopPlatformModule(
     single { createDesktopPreferencesManager(dataDir) }
     single<PlatformOcrService> { DesktopOcrService() }
     single<DocumentExporter> { DesktopDocumentExporter(get()) }
-    single { DesktopCameraController(get()) } bind CameraCaptureController::class
+    single { DesktopCameraController(get(), get()) } bind CameraCaptureController::class
 }
