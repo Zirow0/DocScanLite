@@ -52,6 +52,9 @@ fun EditScreen(
 
     // Collect states from sub-ViewModels
     val corners by boundsViewModel.corners.collectAsState()
+    val curvedBounds by boundsViewModel.curvedBounds.collectAsState()
+    val isCurvedMode by boundsViewModel.isCurvedMode.collectAsState()
+    val detectionMode by boundsViewModel.detectionMode.collectAsState()
     val originalImageWidth by boundsViewModel.originalImageWidth.collectAsState()
     val originalImageHeight by boundsViewModel.originalImageHeight.collectAsState()
     val boundsApplied by boundsViewModel.boundsApplied.collectAsState()
@@ -221,8 +224,23 @@ fun EditScreen(
                                             imageWidth = originalImageWidth,
                                             imageHeight = originalImageHeight,
                                             corners = corners,
+                                            curvedBounds = curvedBounds,
+                                            isCurvedMode = isCurvedMode,
+                                            detectionMode = detectionMode,
                                             onCornerDrag = { index, newPosition ->
                                                 boundsViewModel.updateCorner(index, newPosition)
+                                            },
+                                            onControlPointDrag = { edgeIdx, handleIdx, newPos ->
+                                                boundsViewModel.updateControlPoint(edgeIdx, handleIdx, newPos)
+                                            },
+                                            onEdgeMidpointDrag = { edgeIdx, newMid ->
+                                                boundsViewModel.updateEdgeMidpoint(edgeIdx, newMid)
+                                            },
+                                            onCurvedModeChange = { enabled ->
+                                                boundsViewModel.setCurvedMode(enabled)
+                                            },
+                                            onFlattenCurves = {
+                                                boundsViewModel.flattenCurves()
                                             }
                                         )
                                     }

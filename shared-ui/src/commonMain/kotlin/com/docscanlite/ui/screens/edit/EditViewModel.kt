@@ -2,6 +2,7 @@ package com.docscanlite.ui.screens.edit
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.docscanlite.core.graphics.CurvedDocumentBounds
 import com.docscanlite.core.graphics.PlatformBitmap
 import com.docscanlite.core.graphics.Point2f
 import com.docscanlite.core.utils.AppLog
@@ -127,20 +128,24 @@ class EditViewModel(
                         }
 
                         val bounds = document.bounds
-                        if (bounds != null && bounds.size == 8) {
-                            val corners = listOf(
-                                Point2f(bounds[0], bounds[1]),
-                                Point2f(bounds[2], bounds[3]),
-                                Point2f(bounds[4], bounds[5]),
-                                Point2f(bounds[6], bounds[7])
+                        val parsedCurved = bounds?.let { CurvedDocumentBounds.fromFloatList(it) }
+                        if (parsedCurved != null) {
+                            boundsViewModel.setCurvedBounds(
+                                bounds = parsedCurved,
+                                enableCurvedMode = bounds.size == 24 || !parsedCurved.isEffectivelyStraight(3f),
+                                mode = if (bounds.size == 24) "saved_curved" else "saved_quad"
                             )
-                            boundsViewModel.setCorners(corners)
                             boundsViewModel.setBoundsApplied(true)
                             boundsViewModel.setImageDimensions(width, height)
                         } else {
                             val bitmap = ImageUtils.loadBitmapFromPath(pathToLoad, maxSize = 2048)
                             if (bitmap != null) {
-                                boundsViewModel.setCorners(boundsDetector.detectBounds(bitmap))
+                                val detected = boundsDetector.detectCurvedBounds(bitmap)
+                                boundsViewModel.setCurvedBounds(
+                                    bounds = detected.curvedBounds,
+                                    enableCurvedMode = !detected.curvedBounds.isEffectivelyStraight(3f),
+                                    mode = detected.mode
+                                )
                                 boundsViewModel.setImageDimensions(bitmap.width, bitmap.height)
                                 bitmap.recycle()
                             }
@@ -210,13 +215,17 @@ class EditViewModel(
 
                     val detectionBitmap = ImageUtils.loadBitmapFromPath(imagePath, maxSize = 2048)
                     if (detectionBitmap != null) {
-                        val detected = boundsDetector.detectBoundsWithConfidence(detectionBitmap)
+                        val detected = boundsDetector.detectCurvedBounds(detectionBitmap)
                         AppLog.d(
                             "EditViewModel",
-                            "Auto-detected bounds (${detected.corners.size} corners, confidence=${detected.confidence})"
+                            "Auto-detected curved bounds mode=${detected.mode} confidence=${detected.confidence} straight=${detected.curvedBounds.isEffectivelyStraight(3f)}"
                         )
                         boundsViewModel.setImageDimensions(detectionBitmap.width, detectionBitmap.height)
-                        boundsViewModel.setCorners(detected.corners)
+                        boundsViewModel.setCurvedBounds(
+                            bounds = detected.curvedBounds,
+                            enableCurvedMode = !detected.curvedBounds.isEffectivelyStraight(3f),
+                            mode = detected.mode
+                        )
                         detectionBitmap.recycle()
 
                         withContext(Dispatchers.Main) {

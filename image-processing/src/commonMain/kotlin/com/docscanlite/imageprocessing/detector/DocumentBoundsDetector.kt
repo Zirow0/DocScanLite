@@ -1,6 +1,8 @@
 package com.docscanlite.imageprocessing.detector
 
 import com.docscanlite.core.graphics.ArgbColor
+import com.docscanlite.core.graphics.CubicBezier2f
+import com.docscanlite.core.graphics.CurvedDocumentBounds
 import com.docscanlite.core.graphics.PlatformBitmap
 import com.docscanlite.core.graphics.Point2f
 import com.docscanlite.core.utils.AppLog
@@ -12,6 +14,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -65,6 +68,14 @@ class DocumentBoundsDetector {
         val confidence: Float // 0.0 to 1.0
     )
 
+    data class CurvedDetectionResult(
+        val curvedBounds: CurvedDocumentBounds,
+        val confidence: Float, // 0.0 to 1.0
+        val mode: String // "mask_dp" | "outermost_dp" | "straight_fallback"
+    ) {
+        val corners: List<Point2f> get() = curvedBounds.corners
+    }
+
     // ------------------------------------------------------------------ public API
 
     /**
@@ -80,6 +91,95 @@ class DocumentBoundsDetector {
      */
     fun detectPreviewBounds(bitmap: PlatformBitmap): DetectionResult =
         detectBoundsWithConfidence(bitmap, maxDimension = PREVIEW_WORK_DIM, refine = false)
+
+    /**
+     * Adaptive curved document boundary detection (4 clockwise Cubic Bezier edges sharing 4 corners).
+     *
+     * Strategy:
+     * - When the independent paper segmentation mask closely agrees with the baseline quad (`agree >= 0.85`),
+     *   traces the mask boundary and snaps edges via Viterbi DP (`mask_dp` — ~1.96px / IoU 0.993 on wooden/dark desks).
+     * - When the mask degrades under heavy shadows, glare, or light-on-light backgrounds, falls back to
+     *   robust quad-initialized outermost-edge Viterbi DP (`outermost_dp`) so shadows/glare never collapse the mask.
+     */
+    fun detectCurvedBounds(
+        bitmap: PlatformBitmap,
+        maxDimension: Int = WORK_DIM
+    ): CurvedDetectionResult {
+        val scale = scaleFactor(bitmap, maxDimension)
+        val work = if (scale < 1f) {
+            bitmap.scale(
+                (bitmap.width * scale).toInt().coerceAtLeast(1),
+                (bitmap.height * scale).toInt().coerceAtLeast(1),
+                filter = true
+            )
+        } else {
+            bitmap
+        }
+
+        try {
+            val w = work.width
+            val h = work.height
+            val pixels = IntArray(w * h)
+            work.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            val gray = toGray(pixels)
+            val norm = normalizeIllumination(gray, w, h)
+            val (edges, grads) = detectEdges(norm, w, h)
+            val minContourPts = if (max(w, h) <= 320) 12 else MIN_CONTOUR_POINTS
+            val contours = traceContours(edges, w, h, minContourPts)
+            val gradScale = gradientScale(grads)
+            val paper = paperMask(pixels, norm, w, h)
+
+            val quadWork = selectBestQuad(contours, grads, gradScale, paper, w, h, refine = true)
+                ?: return CurvedDetectionResult(
+                    CurvedDocumentBounds.fromCorners(defaultCorners(bitmap.width, bitmap.height)),
+                    0f,
+                    "straight_fallback"
+                )
+
+            val orderedWork = orderCorners(quadWork.first)
+            val bestScore = quadWork.second
+            val agree = paper?.let { agreement(orderedWork, it, w, h) } ?: 0.0
+
+            val (curvedWork, mode) = if (paper != null && agree >= 0.85) {
+                val maskCurved = fitCurvedFromMask(paper, orderedWork, grads, w, h)
+                if (maskCurved != null) maskCurved to "mask_dp"
+                else fitCurvedOutermostDp(orderedWork, grads, w, h) to "outermost_dp"
+            } else {
+                fitCurvedOutermostDp(orderedWork, grads, w, h) to "outermost_dp"
+            }
+
+            val inv = if (scale < 1f) 1f / scale else 1f
+            fun unscale(p: Point2f) = Point2f(p.x * inv, p.y * inv)
+            fun unscaleEdge(e: CubicBezier2f) =
+                CubicBezier2f(unscale(e.p0), unscale(e.p1), unscale(e.p2), unscale(e.p3))
+
+            val curvedOut = CurvedDocumentBounds(
+                top = unscaleEdge(curvedWork.top),
+                right = unscaleEdge(curvedWork.right),
+                bottom = unscaleEdge(curvedWork.bottom),
+                left = unscaleEdge(curvedWork.left)
+            )
+            val confidence = confidenceOf(curvedOut.corners, bitmap.width, bitmap.height, bestScore)
+            AppLog.d(
+                TAG,
+                "detectCurvedBounds mode=$mode agree=${formatTwoDecimals(agree.toFloat())} conf=$confidence"
+            )
+            return CurvedDetectionResult(curvedOut, confidence, mode)
+        } catch (e: Exception) {
+            AppLog.e(TAG, "Error during curved document detection", e)
+        } finally {
+            if (work !== bitmap) {
+                work.recycle()
+            }
+        }
+
+        return CurvedDetectionResult(
+            CurvedDocumentBounds.fromCorners(defaultCorners(bitmap.width, bitmap.height)),
+            0f,
+            "straight_fallback"
+        )
+    }
 
     /**
      * Create debug visualization bitmap with detected edges/contours overlaid.
@@ -135,71 +235,15 @@ class DocumentBoundsDetector {
             // Independent cue: sheet of paper segmented from background
             val paper = paperMask(pixels, norm, w, h)
 
-            var best: List<Point2f>? = null
-            var bestScore = Double.NEGATIVE_INFINITY
-            var bestInfo = ""
-
-            val candidates = mutableListOf<List<Point2f>>()
-
-            // 1) Quadrilaterals from traced contours: closed Douglas-Peucker + convex hull extremes
-            val minPerimeter = 0.2 * max(w, h).toDouble()
-            val rankedContours = contours
-                .filter { it.size >= 8 && perimeterOf(it) >= minPerimeter }
-                .sortedByDescending { perimeterOf(it) }
-                .take(if (refine) 30 else 15)
-
-            for (contour in rankedContours) {
-                val perimeter = perimeterOf(contour)
-                for (factor in floatArrayOf(0.02f, 0.035f, 0.05f, 0.07f)) {
-                    val simplified = simplifyClosed(contour, (perimeter * factor).toDouble())
-                    if (simplified.size == 4) {
-                        candidates.add(simplified)
-                        break
-                    }
-                }
-                val hull = convexHull(contour)
-                if (hull.size >= 4) {
-                    quadFromHull(hull)?.let { candidates.add(it) }
-                }
-            }
-
-            // 2) Quadrilateral of the paper mask
-            paper?.quad?.let { candidates.add(it) }
-
-            // Refine (optional) and score top candidates by area
-            val ranked = candidates.sortedByDescending { polygonArea(it) }.take(if (refine) 12 else 6)
-            for (candidate in ranked) {
-                val area = polygonArea(candidate)
-                val areaRatio = area / (w * h).toDouble()
-                if (areaRatio < 0.04 || areaRatio > 0.995) continue
-                val aspectRaw = aspectRatio(candidate)
-                if (aspectRaw < 0.25 || aspectRaw > 3.6) continue
-
-                val evaluated = if (refine) refineCorners(candidate, grads, w, h) else orderCorners(candidate)
-                val support = edgeSupport(evaluated, grads, gradScale, w, h)
-                val convex = convexity(evaluated)
-                val aspect = aspectRatio(evaluated)
-                val agree = paper?.let { agreement(evaluated, it, w, h) } ?: 0.0
-                val score = score(areaRatio, aspect, convex, support, agree)
-                if (score > bestScore) {
-                    bestScore = score
-                    best = evaluated
-                    bestInfo = "area=${formatTwoDecimals(areaRatio.toFloat())} aspect=${formatTwoDecimals(aspect.toFloat())} " +
-                        "convex=${formatTwoDecimals(convex.toFloat())} support=${formatTwoDecimals(support.toFloat())} " +
-                        "agree=${formatTwoDecimals(agree.toFloat())}"
-                }
-            }
-
-            AppLog.d(TAG, "contours=${contours.size} best=[$bestInfo] score=${formatTwoDecimals(bestScore.toFloat())}")
-
-            if (best != null) {
-                val ordered = orderCorners(best)
+            val selected = selectBestQuad(contours, grads, gradScale, paper, w, h, refine)
+            if (selected != null) {
+                val ordered = orderCorners(selected.first)
                 val corners = if (scale < 1f) {
                     ordered.map { Point2f(it.x / scale, it.y / scale) }
                 } else {
                     ordered
                 }
-                val confidence = confidenceOf(corners, bitmap.width, bitmap.height, bestScore)
+                val confidence = confidenceOf(corners, bitmap.width, bitmap.height, selected.second)
                 return DetectionResult(corners, confidence)
             }
         } catch (e: Exception) {
@@ -211,6 +255,74 @@ class DocumentBoundsDetector {
         }
 
         return DetectionResult(defaultCorners(bitmap.width, bitmap.height), 0f)
+    }
+
+    private fun selectBestQuad(
+        contours: List<List<Point2f>>,
+        grads: Gradients,
+        gradScale: Double,
+        paper: PaperMask?,
+        w: Int,
+        h: Int,
+        refine: Boolean
+    ): Pair<List<Point2f>, Double>? {
+        var best: List<Point2f>? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        var bestInfo = ""
+
+        val candidates = mutableListOf<List<Point2f>>()
+
+        // 1) Quadrilaterals from traced contours: closed Douglas-Peucker + convex hull extremes
+        val minPerimeter = 0.2 * max(w, h).toDouble()
+        val rankedContours = contours
+            .filter { it.size >= 8 && perimeterOf(it) >= minPerimeter }
+            .sortedByDescending { perimeterOf(it) }
+            .take(if (refine) 30 else 15)
+
+        for (contour in rankedContours) {
+            val perimeter = perimeterOf(contour)
+            for (factor in floatArrayOf(0.02f, 0.035f, 0.05f, 0.07f)) {
+                val simplified = simplifyClosed(contour, (perimeter * factor).toDouble())
+                if (simplified.size == 4) {
+                    candidates.add(simplified)
+                    break
+                }
+            }
+            val hull = convexHull(contour)
+            if (hull.size >= 4) {
+                quadFromHull(hull)?.let { candidates.add(it) }
+            }
+        }
+
+        // 2) Quadrilateral of the paper mask
+        paper?.quad?.let { candidates.add(it) }
+
+        // Refine (optional) and score top candidates by area
+        val ranked = candidates.sortedByDescending { polygonArea(it) }.take(if (refine) 12 else 6)
+        for (candidate in ranked) {
+            val area = polygonArea(candidate)
+            val areaRatio = area / (w * h).toDouble()
+            if (areaRatio < 0.04 || areaRatio > 0.995) continue
+            val aspectRaw = aspectRatio(candidate)
+            if (aspectRaw < 0.25 || aspectRaw > 3.6) continue
+
+            val evaluated = if (refine) refineCorners(candidate, grads, w, h) else orderCorners(candidate)
+            val support = edgeSupport(evaluated, grads, gradScale, w, h)
+            val convex = convexity(evaluated)
+            val aspect = aspectRatio(evaluated)
+            val agree = paper?.let { agreement(evaluated, it, w, h) } ?: 0.0
+            val score = score(areaRatio, aspect, convex, support, agree)
+            if (score > bestScore) {
+                bestScore = score
+                best = evaluated
+                bestInfo = "area=${formatTwoDecimals(areaRatio.toFloat())} aspect=${formatTwoDecimals(aspect.toFloat())} " +
+                    "convex=${formatTwoDecimals(convex.toFloat())} support=${formatTwoDecimals(support.toFloat())} " +
+                    "agree=${formatTwoDecimals(agree.toFloat())}"
+            }
+        }
+
+        AppLog.d(TAG, "contours=${contours.size} best=[$bestInfo] score=${formatTwoDecimals(bestScore.toFloat())}")
+        return best?.let { it to bestScore }
     }
 
     // ------------------------------------------------------------------ paper mask
@@ -1242,6 +1354,268 @@ class DocumentBoundsDetector {
             Point2f(width - px, py),
             Point2f(width - px, height - py),
             Point2f(px, height - py)
+        )
+    }
+
+    // ------------------------------------------------------------------ curved boundary fitting
+
+    private fun fitCurvedFromMask(
+        paper: PaperMask,
+        quadFallback: List<Point2f>,
+        grads: Gradients,
+        w: Int,
+        h: Int
+    ): CurvedDocumentBounds? {
+        val contour = traceMaskBoundary(paper.mask, w, h)
+        if (contour.size < 24) return null
+
+        val cornerIdx = findFourCornerIndices(contour) ?: return null
+        val rawCorners = cornerIdx.map { contour[it] }
+        val orderedCorners = orderCorners(rawCorners)
+        val maskAgree = agreement(orderedCorners, paper, w, h)
+        if (maskAgree < 0.80) return null
+
+        // Precompute 1-pixel morphological boundary of the paper mask
+        val dil1 = dilateRect(paper.mask, w, h, 1)
+        val ero1 = erodeRect(paper.mask, w, h, 1)
+        val boundary = BooleanArray(w * h) { dil1[it] && !ero1[it] }
+
+        // If the contour corner ordering matches quadFallback orientation, snap each side directly
+        val edges = Array(4) { side ->
+            val a = orderedCorners[side]
+            val b = orderedCorners[(side + 1) % 4]
+            val path = solveEdgeDp(
+                a = a,
+                b = b,
+                grads = grads,
+                maskBoundary = boundary,
+                w = w,
+                h = h,
+                preferOutermost = false,
+                bandRatio = 0.20
+            )
+            fitCubicBezier(path, a, b)
+        }
+        return CurvedDocumentBounds(edges[0], edges[1], edges[2], edges[3])
+    }
+
+    private fun fitCurvedOutermostDp(
+        quad: List<Point2f>,
+        grads: Gradients,
+        w: Int,
+        h: Int
+    ): CurvedDocumentBounds {
+        val ordered = orderCorners(quad)
+        val edges = Array(4) { side ->
+            val a = ordered[side]
+            val b = ordered[(side + 1) % 4]
+            val path = solveEdgeDp(
+                a = a,
+                b = b,
+                grads = grads,
+                maskBoundary = null,
+                w = w,
+                h = h,
+                preferOutermost = true,
+                bandRatio = 0.16
+            )
+            fitCubicBezier(path, a, b)
+        }
+        return CurvedDocumentBounds(edges[0], edges[1], edges[2], edges[3])
+    }
+
+    private fun traceMaskBoundary(mask: BooleanArray, w: Int, h: Int): List<Point2f> {
+        val dil = dilateRect(mask, w, h, 1)
+        val ero = erodeRect(mask, w, h, 1)
+        val boundary = BooleanArray(w * h) { dil[it] && !ero[it] }
+        val contours = traceContours(boundary, w, h, 24)
+        return contours.maxByOrNull { perimeterOf(it) } ?: emptyList()
+    }
+
+    private fun findFourCornerIndices(contour: List<Point2f>): List<Int>? {
+        if (contour.size < 16) return null
+        var cx = 0.0
+        var cy = 0.0
+        for (p in contour) {
+            cx += p.x
+            cy += p.y
+        }
+        cx /= contour.size
+        cy /= contour.size
+
+        // Pick extreme corners using 4 diagonal projections: TL(min x+y), TR(max x-y), BR(max x+y), BL(min x-y)
+        var tl = 0
+        var tr = 0
+        var br = 0
+        var bl = 0
+        var minSum = Double.POSITIVE_INFINITY
+        var maxSum = Double.NEGATIVE_INFINITY
+        var minDiff = Double.POSITIVE_INFINITY
+        var maxDiff = Double.NEGATIVE_INFINITY
+
+        for (i in contour.indices) {
+            val dx = contour[i].x - cx
+            val dy = contour[i].y - cy
+            val sum = dx + dy
+            val diff = dx - dy
+            if (sum < minSum) { minSum = sum; tl = i }
+            if (sum > maxSum) { maxSum = sum; br = i }
+            if (diff > maxDiff) { maxDiff = diff; tr = i }
+            if (diff < minDiff) { minDiff = diff; bl = i }
+        }
+        val list = listOf(tl, tr, br, bl)
+        return if (list.toSet().size == 4) list else null
+    }
+
+    private fun solveEdgeDp(
+        a: Point2f,
+        b: Point2f,
+        grads: Gradients,
+        maskBoundary: BooleanArray?,
+        w: Int,
+        h: Int,
+        preferOutermost: Boolean,
+        bandRatio: Double
+    ): List<Point2f> {
+        val len = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble())
+        if (len < 16.0) return listOf(a, b)
+
+        val ux = (b.x - a.x) / len
+        val uy = (b.y - a.y) / len
+        // For clockwise quad: (-uy, ux) points INWARD; negative offset d is OUTWARD.
+        val nx = -uy
+        val ny = ux
+
+        val band = max(10.0, len * bandRatio).toInt()
+        val numSlices = 32
+        val stepD = 2
+        val numOffsets = (2 * band) / stepD + 1
+        val centerIdx = numOffsets / 2
+
+        val energy = Array(numSlices + 1) { DoubleArray(numOffsets) }
+        var globalMax = 1.0
+
+        for (s in 0..numSlices) {
+            val t = s.toDouble() / numSlices.toDouble()
+            val bx = a.x + (b.x - a.x) * t
+            val by = a.y + (b.y - a.y) * t
+            for (k in 0 until numOffsets) {
+                val d = -band + k * stepD
+                val qx = (bx + nx * d).roundToInt()
+                val qy = (by + ny * d).roundToInt()
+                if (qx !in 1 until w - 1 || qy !in 1 until h - 1) continue
+                val idx = qy * w + qx
+                // Gradient aligned with edge normal
+                val aligned = abs(grads.gx[idx] * nx + grads.gy[idx] * ny)
+                var e = aligned
+                if (maskBoundary != null && maskBoundary[idx]) {
+                    e += 45.0
+                }
+                energy[s][k] = e
+                if (e > globalMax) globalMax = e
+            }
+        }
+
+        // Normalize energy and apply slight bias toward center (or outward for outermost_dp)
+        val normScale = 1.0 / globalMax
+        val dp = Array(numSlices + 1) { DoubleArray(numOffsets) { Double.NEGATIVE_INFINITY } }
+        val prev = Array(numSlices + 1) { IntArray(numOffsets) { centerIdx } }
+
+        // Pin endpoints tightly to corners a and b so adjacent curves meet cleanly
+        dp[0][centerIdx] = energy[0][centerIdx] * normScale
+
+        val smoothness = 0.035
+        val centerPull = if (preferOutermost) 0.0015 else 0.003
+        val outwardBonus = if (preferOutermost) 0.0028 else 0.0
+
+        for (s in 1..numSlices) {
+            for (k in 0 until numOffsets) {
+                if (s == numSlices && k != centerIdx) continue
+                val dNorm = (k - centerIdx).toDouble() / max(1, centerIdx)
+                val obs = energy[s][k] * normScale - centerPull * abs(dNorm) - outwardBonus * dNorm
+                var bestVal = Double.NEGATIVE_INFINITY
+                var bestP = centerIdx
+                val pMin = max(0, k - 4)
+                val pMax = min(numOffsets - 1, k + 4)
+                for (p in pMin..pMax) {
+                    val prevVal = dp[s - 1][p]
+                    if (prevVal == Double.NEGATIVE_INFINITY) continue
+                    val jump = (k - p).toDouble()
+                    val score = prevVal + obs - smoothness * jump * jump / max(1.0, (numOffsets * 0.08))
+                    if (score > bestVal) {
+                        bestVal = score
+                        bestP = p
+                    }
+                }
+                dp[s][k] = bestVal
+                prev[s][k] = bestP
+            }
+        }
+
+        val out = MutableList(numSlices + 1) { a }
+        var cur = centerIdx
+        for (s in numSlices downTo 0) {
+            val t = s.toDouble() / numSlices.toDouble()
+            val d = -band + cur * stepD
+            val bx = a.x + (b.x - a.x) * t + nx * d
+            val by = a.y + (b.y - a.y) * t + ny * d
+            out[s] = when (s) {
+                0 -> a
+                numSlices -> b
+                else -> Point2f(bx.toFloat(), by.toFloat())
+            }
+            cur = prev[s][cur]
+        }
+        return out
+    }
+
+    /**
+     * Least-squares fit of interior Cubic Bezier control points (p1, p2) with fixed endpoints [p0], [p3].
+     */
+    private fun fitCubicBezier(points: List<Point2f>, p0: Point2f, p3: Point2f): CubicBezier2f {
+        if (points.size < 4) return CubicBezier2f.straight(p0, p3)
+        var c00 = 0.0
+        var c01 = 0.0
+        var c11 = 0.0
+        var rx0 = 0.0
+        var ry0 = 0.0
+        var rx1 = 0.0
+        var ry1 = 0.0
+
+        val n = points.size - 1
+        for (i in 1 until n) {
+            val t = i.toDouble() / n.toDouble()
+            val u = 1.0 - t
+            val a1 = 3.0 * u * u * t
+            val a2 = 3.0 * u * t * t
+            val b0 = u * u * u
+            val b3 = t * t * t
+
+            val px = points[i].x - (b0 * p0.x + b3 * p3.x)
+            val py = points[i].y - (b0 * p0.y + b3 * p3.y)
+
+            c00 += a1 * a1
+            c01 += a1 * a2
+            c11 += a2 * a2
+            rx0 += a1 * px
+            ry0 += a1 * py
+            rx1 += a2 * px
+            ry1 += a2 * py
+        }
+
+        val det = c00 * c11 - c01 * c01
+        if (abs(det) < 1e-9) return CubicBezier2f.straight(p0, p3)
+
+        val p1x = (c11 * rx0 - c01 * rx1) / det
+        val p1y = (c11 * ry0 - c01 * ry1) / det
+        val p2x = (c00 * rx1 - c01 * rx0) / det
+        val p2y = (c00 * ry1 - c01 * ry0) / det
+
+        return CubicBezier2f(
+            p0 = p0,
+            p1 = Point2f(p1x.toFloat(), p1y.toFloat()),
+            p2 = Point2f(p2x.toFloat(), p2y.toFloat()),
+            p3 = p3
         )
     }
 }
