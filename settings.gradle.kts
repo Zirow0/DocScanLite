@@ -1,20 +1,16 @@
 pluginManagement {
     repositories {
-        google {
-            content {
-                includeGroupByRegex("com\\.android.*")
-                includeGroupByRegex("com\\.google.*")
-                includeGroupByRegex("androidx.*")
-            }
-        }
+        google()
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
         mavenCentral()
         gradlePluginPortal()
     }
 }
 dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
     repositories {
         google()
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
         mavenCentral()
         maven { url = uri("https://jitpack.io") } // Для Tesseract4Android
     }
@@ -22,6 +18,8 @@ dependencyResolutionManagement {
 
 rootProject.name = "DocScanLite"
 include(":app")
+include(":desktopApp")
+include(":shared-ui")
 include(":domain")
 include(":data")
 include(":core")

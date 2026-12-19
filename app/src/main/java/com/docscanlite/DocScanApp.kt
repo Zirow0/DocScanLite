@@ -1,31 +1,33 @@
 package com.docscanlite
 
 import android.app.Application
-import dagger.hilt.android.HiltAndroidApp
+import com.docscanlite.di.androidPlatformModule
+import com.docscanlite.di.sharedAppModule
+import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.startKoin
 import timber.log.Timber
 
 /**
- * Application class for DocScan Lite
- * Initializes Hilt and other app-level dependencies
+ * Application class for DocScan Lite on Android
+ * Initializes Koin Multiplatform DI and Timber logging
  */
-@HiltAndroidApp
 class DocScanApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
 
-        // Initialize Timber for logging
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())
         }
 
-        // TODO: Initialize OpenCV when dependency is available
-        // if (OpenCVLoader.initDebug()) {
-        //     Timber.d("OpenCV loaded successfully")
-        // } else {
-        //     Timber.e("OpenCV initialization failed")
-        // }
+        startKoin {
+            androidContext(this@DocScanApp)
+            modules(
+                androidPlatformModule(this@DocScanApp),
+                sharedAppModule
+            )
+        }
 
-        Timber.d("DocScan Lite app initialized")
+        Timber.d("DocScan Lite Android app initialized")
     }
 }
