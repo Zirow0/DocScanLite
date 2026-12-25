@@ -245,9 +245,17 @@ def generate_background(
     if forced_style:
         style = forced_style
     else:
-        style = rng.choice(["dark_desk", "wood_desk", "fabric_slate", "light_desk"])
+        style = rng.choice([
+            "dark_desk",
+            "wood_desk",
+            "fabric_slate",
+            "light_desk",
+            "sharp_lines_desk",
+            "patterned_blanket",
+            "overlapping_sheets",
+        ])
         if hard_lighting and rng.random() < 0.35:
-            style = "light_desk"
+            style = rng.choice(["light_desk", "sharp_lines_desk", "overlapping_sheets"])
 
     yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
     xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
@@ -264,6 +272,74 @@ def generate_background(
         base = np.array([rng.randint(55, 95), rng.randint(55, 90), rng.randint(50, 85)], dtype=np.float32)
         weave = (np.sin(xx * 180.0) * np.sin(yy * 180.0)) * 5.0
         bg = base[None, None, :] + weave[:, :, None]
+    elif style == "sharp_lines_desk":
+        # High-contrast straight table seams / tile joints / ruler edges crossing behind document corners
+        val = rng.randint(65, 175)
+        bg = np.full((h, w, 3), val, dtype=np.float32)
+        bg[:, :, 0] += rng.uniform(-12, 12)
+        bg[:, :, 2] += rng.uniform(-8, 16)
+        bg_u8 = np.clip(bg, 0, 255).astype(np.uint8)
+        num_lines = rng.randint(3, 8)
+        for _ in range(num_lines):
+            orientation = rng.choice(["h", "v", "diag"])
+            thickness = rng.randint(2, 10)
+            is_dark = rng.random() < 0.65
+            color_v = rng.randint(10, 55) if is_dark else rng.randint(205, 248)
+            color = (color_v, color_v + rng.randint(-6, 6), color_v + rng.randint(-6, 6))
+            if orientation == "h":
+                y_pos = rng.randint(int(h * 0.08), int(h * 0.92))
+                cv2.line(bg_u8, (0, y_pos), (w, y_pos + rng.randint(-40, 40)), color, thickness, cv2.LINE_AA)
+            elif orientation == "v":
+                x_pos = rng.randint(int(w * 0.08), int(w * 0.92))
+                cv2.line(bg_u8, (x_pos, 0), (x_pos + rng.randint(-40, 40), h), color, thickness, cv2.LINE_AA)
+            else:
+                cv2.line(
+                    bg_u8,
+                    (rng.randint(0, w), rng.randint(0, h // 3)),
+                    (rng.randint(0, w), rng.randint(2 * h // 3, h)),
+                    color,
+                    thickness,
+                    cv2.LINE_AA,
+                )
+        # Optional thick contrasting strip (like a clipboard edge or dark desk mat)
+        if rng.random() < 0.5:
+            y0 = rng.randint(int(h * 0.05), int(h * 0.75))
+            strip_h = rng.randint(int(h * 0.08), int(h * 0.25))
+            strip_c = rng.randint(20, 65)
+            cv2.rectangle(bg_u8, (0, y0), (w, min(h, y0 + strip_h)), (strip_c, strip_c, strip_c + 5), -1)
+        bg = bg_u8.astype(np.float32)
+    elif style == "patterned_blanket":
+        # High-contrast geometric blanket pattern (stripes + diamonds/crosses)
+        dark_bgr = np.array([rng.randint(28, 65), rng.randint(38, 80), rng.randint(24, 58)], dtype=np.float32)
+        light_bgr = np.array([rng.randint(160, 215), rng.randint(175, 222), rng.randint(175, 225)], dtype=np.float32)
+        bg_u8 = np.full((h, w, 3), dark_bgr.astype(np.uint8), dtype=np.uint8)
+        step = rng.randint(48, 88)
+        color_l = tuple(int(v) for v in light_bgr)
+        for cy in range(0, h + step, step):
+            for cx in range(0, w + step, step):
+                r = step // 3
+                if (cx // step + cy // step) % 2 == 0:
+                    pts = np.array([[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]], dtype=np.int32)
+                    cv2.fillConvexPoly(bg_u8, pts, color_l, cv2.LINE_AA)
+                else:
+                    cv2.line(bg_u8, (cx - r // 2, cy - r // 2), (cx + r // 2, cy + r // 2), color_l, 3, cv2.LINE_AA)
+                    cv2.line(bg_u8, (cx + r // 2, cy - r // 2), (cx - r // 2, cy + r // 2), color_l, 3, cv2.LINE_AA)
+        bg = bg_u8.astype(np.float32)
+    elif style == "overlapping_sheets":
+        # Dark/wood base + 1-2 tilted distractor white sheets peeking behind the target document
+        base = np.array([rng.randint(35, 70), rng.randint(42, 78), rng.randint(48, 92)], dtype=np.float32)
+        bg_u8 = np.clip(base[None, None, :] + yy[:, :, None] * 18.0, 0, 255).astype(np.uint8)
+        for _ in range(rng.randint(1, 2)):
+            cx = rng.randint(int(w * 0.15), int(w * 0.85))
+            cy = rng.randint(int(h * 0.15), int(h * 0.85))
+            rw = rng.randint(int(w * 0.35), int(w * 0.65))
+            rh = rng.randint(int(h * 0.35), int(h * 0.65))
+            ang = rng.uniform(-28.0, 28.0)
+            rect_pts = cv2.boxPoints(((cx, cy), (rw, rh), ang)).astype(np.int32)
+            sv = rng.randint(185, 222)
+            cv2.fillConvexPoly(bg_u8, rect_pts, (sv, sv - 2, sv - 4), cv2.LINE_AA)
+            cv2.polylines(bg_u8, [rect_pts], True, (115, 115, 115), 2, cv2.LINE_AA)
+        bg = bg_u8.astype(np.float32)
     else:  # light_desk (low contrast challenge!)
         val = rng.randint(172, 204)
         c1 = np.array([val + rng.randint(-6, 6), val + rng.randint(-6, 6), val + rng.randint(-6, 6)], dtype=np.float32)
@@ -549,7 +625,16 @@ def main() -> None:
     parser.add_argument("--backgrounds", type=Path, default=None, help="Optional folder of custom background photos")
     parser.add_argument(
         "--background-style",
-        choices=["random", "dark_desk", "wood_desk", "fabric_slate", "light_desk"],
+        choices=[
+            "random",
+            "dark_desk",
+            "wood_desk",
+            "fabric_slate",
+            "light_desk",
+            "sharp_lines_desk",
+            "patterned_blanket",
+            "overlapping_sheets",
+        ],
         default="random",
         help="Force a specific procedural background style (default: random)",
     )
@@ -630,6 +715,11 @@ def main() -> None:
                 [round(float(bottom_cw.p3[0]), 2), round(float(bottom_cw.p3[1]), 2)],
             ]
 
+            corners_4_norm = [
+                [round(float(cx) / float(args.width), 6), round(float(cy) / float(args.height), 6)]
+                for cx, cy in corners_4
+            ]
+
             split = assign_split(sample_idx, total_samples)
             annotation = {
                 "sample_id": sample_id,
@@ -644,6 +734,8 @@ def main() -> None:
                 "jpeg_quality": jpg_q,
                 "augmentations": photo_meta,
                 "corners_4": corners_4,
+                "corners_4_norm": corners_4_norm,
+                "presence": 1,
                 "bezier_edges": {
                     "top": top.to_list(),
                     "right": right.to_list(),
@@ -678,10 +770,13 @@ def main() -> None:
                     "sample_id": sample_id,
                     "split": split,
                     "deformation_type": deformation,
+                    "background_style": bg_style,
                     "image_path": img_rel,
                     "mask_path": mask_rel,
                     "annotation_path": ann_rel,
                     "clean_path": clean_rel,
+                    "corners_4_norm": corners_4_norm,
+                    "presence": 1,
                 }
             )
             sample_idx += 1
@@ -691,6 +786,26 @@ def main() -> None:
         "\n".join(json.dumps(r, ensure_ascii=False) for r in manifest_records) + "\n",
         encoding="utf-8",
     )
+
+    # Export plug-and-play normalized 4-corner CSV tables for ML training (e.g. DocCornerNet / MobileNetV2-SimCC)
+    csv_header = "image_path,x0,y0,x1,y1,x2,y2,x3,y3,presence,deformation_type,background_style\n"
+    by_split: Dict[str, List[str]] = {"train": [], "val": [], "test": [], "all": []}
+    for r in manifest_records:
+        cn = r["corners_4_norm"]
+        row = (
+            f"{r['image_path']},"
+            f"{cn[0][0]},{cn[0][1]},{cn[1][0]},{cn[1][1]},"
+            f"{cn[2][0]},{cn[2][1]},{cn[3][0]},{cn[3][1]},"
+            f"{r['presence']},{r['deformation_type']},{r['background_style']}\n"
+        )
+        by_split[r["split"]].append(row)
+        by_split["all"].append(row)
+    for split_name, rows_list in by_split.items():
+        if rows_list:
+            (args.output / f"corners_{split_name}.csv").write_text(
+                csv_header + "".join(rows_list), encoding="utf-8"
+            )
+
     print(f"Generated {len(manifest_records)} samples from {len(pages)} source page(s) -> {args.output}")
 
 
