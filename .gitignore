@@ -101,3 +101,4 @@ Thumbs.db
 app/release/
 app/debug/
 native/build/
+__pycache__/
